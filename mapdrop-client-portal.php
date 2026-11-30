@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       MapDrop Client Portal
  * Description:       Private client dashboards for MapDrop Digital: monthly summary, analytics, content calendar, directories and requests.
- * Version:           1.3.2
+ * Version:           1.4.0
  * Author:            MapDrop Digital
  * Author URI:        https://mapdropdigital.com
  * Requires at least: 6.0
@@ -14,7 +14,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'MDD_PORTAL_VERSION', '1.3.2' );
+define( 'MDD_PORTAL_VERSION', '1.4.0' );
 define( 'MDD_PORTAL_ROLE', 'mapdrop_client' );
 
 /* -------------------------------------------------------------------------
@@ -1792,4 +1792,320 @@ function mdd_portal_updater() {
 	$checker = \YahnisElsts\PluginUpdateChecker\v6\PucFactory::buildUpdateChecker( MDD_PORTAL_REPO, __FILE__, 'mapdrop-client-portal' );
 	// No releases: the version in this file's header on the main branch is the source of truth.
 	$checker->setBranch( 'main' );
+}
+
+/* -------------------------------------------------------------------------
+ * MapDrop HQ: Michael's admin home (follow-ups, pipeline, client health, site stats)
+ * ---------------------------------------------------------------------- */
+
+add_action( 'admin_menu', 'mdd_hq_menu', 5 );
+
+function mdd_hq_menu() {
+	add_menu_page( 'MapDrop HQ', 'MapDrop HQ', 'manage_options', 'mapdrop-hq', 'mdd_hq_page', 'dashicons-location-alt', 2 );
+	add_submenu_page( 'mapdrop-hq', 'MapDrop HQ', 'Overview', 'manage_options', 'mapdrop-hq', 'mdd_hq_page' );
+	add_submenu_page( 'mapdrop-hq', 'HQ Settings', 'Settings', 'manage_options', 'mapdrop-hq-settings', 'mdd_hq_settings_page' );
+}
+
+// Make HQ the first screen after login for admins.
+add_filter( 'login_redirect', 'mdd_hq_login_redirect', 30, 3 );
+
+function mdd_hq_login_redirect( $redirect_to, $requested, $user ) {
+	if ( $user instanceof WP_User && user_can( $user, 'manage_options' ) && ( '' === $requested || false !== strpos( $requested, 'wp-admin' ) && preg_match( '#wp-admin/?$#', $requested ) ) ) {
+		return admin_url( 'admin.php?page=mapdrop-hq' );
+	}
+	return $redirect_to;
+}
+
+// Also send admins who open the plain Dashboard to HQ (Dashboard stays reachable with ?classic=1).
+add_action( 'load-index.php', 'mdd_hq_dashboard_redirect' );
+
+function mdd_hq_dashboard_redirect() {
+	if ( current_user_can( 'manage_options' ) && empty( $_GET['classic'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification
+		wp_safe_redirect( admin_url( 'admin.php?page=mapdrop-hq' ) );
+		exit;
+	}
+}
+
+add_action( 'admin_init', 'mdd_hq_register_settings' );
+
+function mdd_hq_register_settings() {
+	register_setting( 'mdd_hq', 'mdd_hq_url', array( 'sanitize_callback' => function ( $v ) {
+		$v = esc_url_raw( trim( (string) $v ) );
+		return ( 'script.google.com' === wp_parse_url( $v, PHP_URL_HOST ) ) ? $v : '';
+	} ) );
+	register_setting( 'mdd_hq', 'mdd_hq_key', array( 'sanitize_callback' => function ( $v ) {
+		$v = trim( (string) $v );
+		if ( '' === $v ) {
+			return (string) get_option( 'mdd_hq_key', '' ); // Blank keeps the saved key.
+		}
+		return 'clear' === strtolower( $v ) ? '' : preg_replace( '/[^A-Za-z0-9-]/', '', $v );
+	} ) );
+}
+
+function mdd_hq_settings_page() {
+	$has = '' !== (string) get_option( 'mdd_hq_key', '' );
+	?>
+	<div class="wrap">
+		<h1>MapDrop HQ Settings</h1>
+		<p>Connects HQ to your private <strong>MDD: MapDrop CRM</strong> sheet through its Apps Script bridge. Only summary data comes back, and only admins can see it.</p>
+		<form method="post" action="options.php">
+			<?php settings_fields( 'mdd_hq' ); ?>
+			<table class="form-table" role="presentation">
+				<tr><th scope="row"><label for="mdd_hq_url">CRM bridge URL</label></th><td><input class="large-text" type="url" id="mdd_hq_url" name="mdd_hq_url" value="<?php echo esc_attr( get_option( 'mdd_hq_url', '' ) ); ?>" placeholder="https://script.google.com/macros/s/.../exec"><p class="description">From Apps Script: Deploy &gt; Manage deployments &gt; Web app URL.</p></td></tr>
+				<tr><th scope="row"><label for="mdd_hq_key">CRM bridge key</label></th><td><input class="regular-text" type="password" id="mdd_hq_key" name="mdd_hq_key" value="" autocomplete="off" placeholder="<?php echo $has ? 'Saved (leave blank to keep)' : 'Paste the key from the script log'; ?>"><p class="description">Type <code>clear</code> to remove it.</p></td></tr>
+			</table>
+			<?php submit_button( 'Save' ); ?>
+		</form>
+	</div>
+	<?php
+}
+
+function mdd_hq_crm( $force = false ) {
+	$url = (string) get_option( 'mdd_hq_url', '' );
+	$key = (string) get_option( 'mdd_hq_key', '' );
+	if ( '' === $url || '' === $key ) {
+		return array( 'error' => 'not_connected' );
+	}
+	$cached = $force ? false : get_transient( 'mdd_hq_crm' );
+	if ( false !== $cached ) {
+		return $cached;
+	}
+	$res = wp_remote_post( $url, array( 'timeout' => 20, 'body' => array( 'key' => $key ) ) );
+	if ( is_wp_error( $res ) ) {
+		return array( 'error' => 'unreachable' );
+	}
+	$data = json_decode( wp_remote_retrieve_body( $res ), true );
+	if ( ! is_array( $data ) ) {
+		return array( 'error' => 'bad_response' );
+	}
+	if ( empty( $data['error'] ) ) {
+		set_transient( 'mdd_hq_crm', $data, 30 * MINUTE_IN_SECONDS );
+	}
+	return $data;
+}
+
+function mdd_hq_money( $n ) {
+	return '$' . number_format( (float) $n, 0 );
+}
+
+function mdd_hq_sitekit( $module, $route, $params ) {
+	if ( ! function_exists( 'rest_do_request' ) || ! class_exists( 'Google\\Site_Kit\\Plugin' ) ) {
+		return null;
+	}
+	$key    = 'mdd_hq_sk_' . md5( $module . $route . wp_json_encode( $params ) );
+	$cached = get_transient( $key );
+	if ( false !== $cached ) {
+		return $cached ? $cached : null;
+	}
+	$req = new WP_REST_Request( 'GET', '/google-site-kit/v1/modules/' . $module . '/data/' . $route );
+	foreach ( $params as $k => $v ) {
+		$req->set_param( $k, $v );
+	}
+	$res  = rest_do_request( $req );
+	$data = ( $res && ! $res->is_error() ) ? $res->get_data() : null;
+	set_transient( $key, $data ? $data : 0, 6 * HOUR_IN_SECONDS );
+	return $data;
+}
+
+function mdd_hq_search_totals( $start, $end ) {
+	$rows = mdd_hq_sitekit( 'search-console', 'searchanalytics', array( 'startDate' => $start, 'endDate' => $end ) );
+	if ( ! is_array( $rows ) ) {
+		return null;
+	}
+	$t = array( 'clicks' => 0, 'impressions' => 0 );
+	foreach ( $rows as $r ) {
+		$r               = (array) $r;
+		$t['clicks']      += isset( $r['clicks'] ) ? (float) $r['clicks'] : 0;
+		$t['impressions'] += isset( $r['impressions'] ) ? (float) $r['impressions'] : 0;
+	}
+	return $t;
+}
+
+function mdd_hq_clients() {
+	$out = array();
+	foreach ( get_posts( array( 'post_type' => 'mdd_client', 'numberposts' => -1, 'orderby' => 'title', 'order' => 'ASC' ) ) as $c ) {
+		$open = 0;
+		$urgent = 0;
+		foreach ( mdd_portal_client_requests( $c->ID, 200 ) as $r ) {
+			if ( 'Done' !== get_post_meta( $r->ID, '_mdd_status', true ) ) {
+				$open++;
+				if ( 'Urgent' === get_post_meta( $r->ID, '_mdd_priority', true ) ) {
+					$urgent++;
+				}
+			}
+		}
+		$log   = mdd_portal_worklog_entries( $c->ID );
+		$price = (string) get_post_meta( $c->ID, '_mdd_plan_price', true );
+		$num   = (float) preg_replace( '/[^0-9.]/', '', strtok( $price . ' ', '/ ' ) );
+		$renew = (string) get_post_meta( $c->ID, '_mdd_plan_renews', true );
+		$rts   = $renew ? strtotime( preg_replace( '/^(renews|ends)\s+/i', '', $renew ) ) : false;
+		$done  = (array) get_post_meta( $c->ID, '_mdd_onboard', true );
+		$out[] = array(
+			'id'       => $c->ID,
+			'name'     => get_the_title( $c ),
+			'open'     => $open,
+			'urgent'   => $urgent,
+			'profile'  => mdd_portal_profile_progress( $c->ID ),
+			'onboard'  => count( array_intersect( $done, array_keys( mdd_portal_onboard_items() ) ) ) . '/' . count( mdd_portal_onboard_items() ),
+			'lastwork' => $log ? $log[0][0] : 0,
+			'plan'     => (string) get_post_meta( $c->ID, '_mdd_plan_name', true ),
+			'mrr'      => ( $num && preg_match( '/month|mo\b/i', $price ) ) ? $num : 0,
+			'renew'    => $rts ? $rts : 0,
+			'brief'    => get_post_meta( $c->ID, '_mdd_brief_status', true ),
+		);
+	}
+	return $out;
+}
+
+function mdd_hq_page() {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		return;
+	}
+	$force   = isset( $_GET['refresh'] ) && check_admin_referer( 'mdd_hq_refresh' ); // phpcs:ignore WordPress.Security.NonceVerification
+	$crm     = mdd_hq_crm( $force );
+	$clients = mdd_hq_clients();
+	$mrr     = array_sum( wp_list_pluck( $clients, 'mrr' ) );
+	$soon    = array_filter( $clients, function ( $c ) {
+		return $c['renew'] && $c['renew'] - time() < 30 * DAY_IN_SECONDS && $c['renew'] > time() - DAY_IN_SECONDS;
+	} );
+
+	// Open portal requests, urgent first.
+	$reqs = get_posts( array( 'post_type' => 'mdd_request', 'numberposts' => 40, 'orderby' => 'date', 'order' => 'DESC' ) );
+	$reqs = array_values( array_filter( $reqs, function ( $r ) {
+		return 'Done' !== get_post_meta( $r->ID, '_mdd_status', true );
+	} ) );
+	usort( $reqs, function ( $a, $b ) {
+		return (int) ( 'Urgent' === get_post_meta( $b->ID, '_mdd_priority', true ) ) - (int) ( 'Urgent' === get_post_meta( $a->ID, '_mdd_priority', true ) );
+	} );
+
+	$b = mdd_portal_brand();
+	?>
+	<style>
+	.mhq{--a:<?php echo esc_html( $b['accent'] ); ?>;--n:<?php echo esc_html( $b['navy'] ); ?>;max-width:1280px}
+	.mhq h1{display:flex;align-items:center;gap:10px}
+	.mhq .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:12px;margin:16px 0}
+	.mhq .stat{background:#fff;border:1px solid #e3e6ee;border-left:4px solid var(--a);border-radius:10px;padding:14px}
+	.mhq .stat .l{color:#5d6678;font-size:12px;text-transform:uppercase;letter-spacing:.04em}
+	.mhq .stat .v{font-size:26px;font-weight:700;color:var(--n);margin-top:4px}
+	.mhq .cols{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+	.mhq .card{background:#fff;border:1px solid #e3e6ee;border-radius:12px;padding:16px 18px;margin-bottom:16px}
+	.mhq .card h2{margin:0 0 10px;font-size:15px}
+	.mhq table{width:100%;border-collapse:collapse}.mhq th{text-align:left;color:#5d6678;font-weight:600;border-bottom:2px solid #e3e6ee;padding:7px 6px;font-size:12px}
+	.mhq td{border-bottom:1px solid #eef0f5;padding:7px 6px;vertical-align:top}
+	.mhq .tag{display:inline-block;padding:2px 8px;border-radius:99px;background:#eef0f5;font-size:11px}
+	.mhq .warn{background:#fde8e6;color:#b3261e}.mhq .ok{background:#e3f4ea;color:#1a7f4b}.mhq .hot{background:#fff2e5;color:#9a4a00}
+	.mhq .muted{color:#5d6678}
+	@media(max-width:1100px){.mhq .cols{grid-template-columns:1fr}}
+	</style>
+	<div class="wrap mhq">
+		<h1><span class="dashicons dashicons-location-alt" style="color:var(--a)"></span> MapDrop HQ</h1>
+		<p class="muted"><?php echo esc_html( date_i18n( 'l, F j' ) ); ?> · <a href="<?php echo esc_url( wp_nonce_url( admin_url( 'admin.php?page=mapdrop-hq&refresh=1' ), 'mdd_hq_refresh' ) ); ?>">Refresh CRM data</a> · <a href="<?php echo esc_url( admin_url( 'index.php?classic=1' ) ); ?>">Classic WordPress dashboard</a></p>
+
+		<?php
+		$followups = isset( $crm['followups'] ) ? (array) $crm['followups'] : array();
+		$held      = isset( $crm['inbox']['held'] ) ? (int) $crm['inbox']['held'] : 0;
+		?>
+		<div class="grid">
+			<div class="stat"><div class="l">Follow-ups due</div><div class="v"><?php echo isset( $crm['error'] ) ? '–' : esc_html( count( $followups ) ); ?></div></div>
+			<div class="stat"><div class="l">Held in inbox</div><div class="v"><?php echo isset( $crm['error'] ) ? '–' : esc_html( $held ); ?></div></div>
+			<div class="stat"><div class="l">Open client requests</div><div class="v"><?php echo esc_html( count( $reqs ) ); ?></div></div>
+			<div class="stat"><div class="l">Monthly revenue (plans)</div><div class="v"><?php echo esc_html( mdd_hq_money( $mrr ) ); ?></div></div>
+			<div class="stat"><div class="l">Open pipeline / mo</div><div class="v"><?php echo isset( $crm['pipeline_value'] ) ? esc_html( mdd_hq_money( $crm['pipeline_value'] ) ) : '–'; ?></div></div>
+			<div class="stat"><div class="l">Renewals in 30 days</div><div class="v"><?php echo esc_html( count( $soon ) ); ?></div></div>
+		</div>
+
+		<?php if ( isset( $crm['error'] ) ) : ?>
+			<div class="notice notice-warning inline"><p><?php echo 'not_connected' === $crm['error'] ? 'Connect your MapDrop CRM in <a href="' . esc_url( admin_url( 'admin.php?page=mapdrop-hq-settings' ) ) . '">HQ Settings</a> to see follow-ups and pipeline.' : 'Could not reach the CRM bridge right now (' . esc_html( $crm['error'] ) . '). Check the URL and key in HQ Settings.'; ?></p></div>
+		<?php endif; ?>
+
+		<div class="cols">
+			<div>
+				<div class="card"><h2>Today: follow-ups and leads</h2>
+				<?php if ( $followups ) : ?>
+					<table><thead><tr><th>Who</th><th>Status</th><th>Next action</th><th>Due</th><th></th></tr></thead><tbody>
+					<?php foreach ( $followups as $f ) :
+						$late = $f['due'] && $f['due'] < wp_date( 'Y-m-d' ); ?>
+						<tr><td><strong><?php echo esc_html( $f['name'] ); ?></strong><?php echo $f['business'] ? '<br><span class="muted">' . esc_html( $f['business'] ) . '</span>' : ''; ?></td>
+						<td><span class="tag"><?php echo esc_html( $f['status'] ); ?></span></td>
+						<td><?php echo esc_html( $f['next'] ); ?></td>
+						<td><?php echo $f['due'] ? '<span class="tag ' . ( $late ? 'warn' : 'hot' ) . '">' . esc_html( $f['due'] ) . '</span>' : ''; ?></td>
+						<td><?php echo preg_match( '#^https://mail\.google\.com/#', $f['link'] ) ? '<a href="' . esc_url( $f['link'] ) . '" target="_blank" rel="noopener">Email</a>' : ''; ?></td></tr>
+					<?php endforeach; ?>
+					</tbody></table>
+				<?php else : ?>
+					<p class="muted"><?php echo isset( $crm['error'] ) ? 'Waiting on the CRM connection.' : 'Nothing due. Nice.'; ?></p>
+				<?php endif; ?>
+				<?php if ( ! empty( $crm['inbox'] ) ) : ?>
+					<p class="muted" style="margin-top:12px"><strong>Inbox agent, last run <?php echo esc_html( $crm['inbox']['date'] ); ?>:</strong> <?php echo esc_html( $crm['inbox']['notes'] ); ?></p>
+				<?php endif; ?>
+				<?php if ( ! empty( $crm['crm_url'] ) && preg_match( '#^https://docs\.google\.com/#', $crm['crm_url'] ) ) : ?>
+					<p><a class="button" href="<?php echo esc_url( $crm['crm_url'] ); ?>" target="_blank" rel="noopener">Open MapDrop CRM</a></p>
+				<?php endif; ?>
+				</div>
+
+				<div class="card"><h2>Client requests</h2>
+				<?php if ( $reqs ) : ?>
+					<table><thead><tr><th>Request</th><th>Client</th><th>Status</th><th>Sent</th></tr></thead><tbody>
+					<?php foreach ( array_slice( $reqs, 0, 10 ) as $r ) :
+						$pri = get_post_meta( $r->ID, '_mdd_priority', true ); ?>
+						<tr><td><a href="<?php echo esc_url( get_edit_post_link( $r->ID ) ); ?>"><?php echo esc_html( get_the_title( $r ) ); ?></a><?php echo 'Urgent' === $pri ? ' <span class="tag warn">Urgent</span>' : ''; ?></td>
+						<td><?php echo esc_html( get_the_title( (int) get_post_meta( $r->ID, '_mdd_client_id', true ) ) ); ?></td>
+						<td><span class="tag"><?php echo esc_html( get_post_meta( $r->ID, '_mdd_status', true ) ); ?></span></td>
+						<td class="muted"><?php echo esc_html( get_the_date( 'M j', $r ) ); ?></td></tr>
+					<?php endforeach; ?>
+					</tbody></table>
+				<?php else : ?><p class="muted">No open requests.</p><?php endif; ?>
+				</div>
+			</div>
+
+			<div>
+				<div class="card"><h2>Pipeline by status</h2>
+				<?php if ( ! empty( $crm['by_status'] ) ) : ?>
+					<table><tbody>
+					<?php arsort( $crm['by_status'] ); foreach ( $crm['by_status'] as $st => $n ) : ?>
+						<tr><td><?php echo esc_html( $st ); ?></td><td style="text-align:right"><strong><?php echo esc_html( $n ); ?></strong></td></tr>
+					<?php endforeach; ?>
+					</tbody></table>
+					<p class="muted"><?php echo esc_html( (int) $crm['people'] ); ?> people in the CRM (platforms and personal emails left out).</p>
+				<?php else : ?><p class="muted"><?php echo isset( $crm['error'] ) ? 'Waiting on the CRM connection.' : 'No leads yet. Once real people email you, they show up here.'; ?></p><?php endif; ?>
+				</div>
+
+				<div class="card"><h2>mapdropdigital.com in Google (last 28 days)</h2>
+				<?php
+				$end  = wp_date( 'Y-m-d', strtotime( '-2 days' ) );
+				$cur  = mdd_hq_search_totals( wp_date( 'Y-m-d', strtotime( '-29 days' ) ), $end );
+				$prev = mdd_hq_search_totals( wp_date( 'Y-m-d', strtotime( '-57 days' ) ), wp_date( 'Y-m-d', strtotime( '-30 days' ) ) );
+				if ( $cur ) :
+					foreach ( array( 'clicks' => 'Clicks', 'impressions' => 'Times shown in search' ) as $k => $label ) :
+						$chg = ( $prev && $prev[ $k ] > 0 ) ? round( ( $cur[ $k ] - $prev[ $k ] ) / $prev[ $k ] * 100 ) : null; ?>
+						<p><strong style="font-size:20px;color:var(--n)"><?php echo esc_html( number_format( $cur[ $k ] ) ); ?></strong> <?php echo esc_html( $label ); ?><?php echo null !== $chg ? ' <span class="tag ' . ( $chg >= 0 ? 'ok' : 'warn' ) . '">' . esc_html( ( $chg >= 0 ? '+' : '' ) . $chg . '%' ) . '</span>' : ''; ?></p>
+					<?php endforeach;
+				else : ?>
+					<p class="muted">Search data isn't available from Site Kit yet. Connect Site Kit with michael@mapdropdigital.com and it fills in here.</p>
+				<?php endif; ?>
+				<p><a class="button" href="<?php echo esc_url( admin_url( 'admin.php?page=googlesitekit-dashboard' ) ); ?>">Full Site Kit dashboard</a></p>
+				</div>
+			</div>
+		</div>
+
+		<div class="card"><h2>Client health</h2>
+			<table><thead><tr><th>Client</th><th>Open requests</th><th>Brand Profile</th><th>Setup</th><th>Last work logged</th><th>Plan</th><th>Renews</th><th></th></tr></thead><tbody>
+			<?php foreach ( $clients as $c ) :
+				$stale = $c['lastwork'] && time() - $c['lastwork'] > 14 * DAY_IN_SECONDS; ?>
+				<tr>
+					<td><strong><?php echo esc_html( $c['name'] ); ?></strong><?php echo 'changed' === $c['brief'] ? ' <span class="tag hot">Profile changed</span>' : ''; ?></td>
+					<td><?php echo $c['open'] ? '<span class="tag ' . ( $c['urgent'] ? 'warn' : 'hot' ) . '">' . esc_html( $c['open'] ) . '</span>' : '<span class="muted">0</span>'; ?></td>
+					<td><?php echo esc_html( $c['profile'] ); ?>%</td>
+					<td><?php echo esc_html( $c['onboard'] ); ?></td>
+					<td><?php echo $c['lastwork'] ? '<span class="' . ( $stale ? 'tag warn' : '' ) . '">' . esc_html( date_i18n( 'M j', $c['lastwork'] ) ) . '</span>' : '<span class="muted">None yet</span>'; ?></td>
+					<td><?php echo esc_html( $c['plan'] ? $c['plan'] : '–' ); ?><?php echo $c['mrr'] ? ' <span class="muted">(' . esc_html( mdd_hq_money( $c['mrr'] ) ) . '/mo)</span>' : ''; ?></td>
+					<td><?php echo $c['renew'] ? esc_html( date_i18n( 'M j, Y', $c['renew'] ) ) : '<span class="muted">–</span>'; ?></td>
+					<td><a href="<?php echo esc_url( mdd_portal_url( array( 'client' => $c['id'] ) ) ); ?>" target="_blank" rel="noopener">Portal</a> · <a href="<?php echo esc_url( get_edit_post_link( $c['id'] ) ); ?>">Edit</a></td>
+				</tr>
+			<?php endforeach; ?>
+			</tbody></table>
+			<p class="muted">Red "last work" means nothing logged in 14+ days. Monthly revenue counts plans whose price says "/month".</p>
+		</div>
+	</div>
+	<?php
 }
