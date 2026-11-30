@@ -7,8 +7,7 @@ This repo holds plugin code only. Client data (profiles, requests, logins, analy
 ## Releasing an update
 
 1. Bump the version in `mapdrop-client-portal.php` (header and `MDD_PORTAL_VERSION`).
-2. Build `mapdrop-client-portal.zip` with the `mapdrop-client-portal/` folder at its root.
-3. Create a GitHub release tagged `vX.Y.Z` and attach the zip.
+2. Commit and push to `main`.
 
 WordPress picks it up within about 12 hours (or click "Check for updates" on the Plugins page) and shows "Update now".
 

@@ -1790,6 +1790,6 @@ function mdd_portal_updater() {
 	}
 	require_once __DIR__ . '/lib/plugin-update-checker/plugin-update-checker.php';
 	$checker = \YahnisElsts\PluginUpdateChecker\v6\PucFactory::buildUpdateChecker( MDD_PORTAL_REPO, __FILE__, 'mapdrop-client-portal' );
+	// No releases: the version in this file's header on the main branch is the source of truth.
 	$checker->setBranch( 'main' );
-	$checker->getVcsApi()->enableReleaseAssets( '/mapdrop-client-portal\.zip($|[?&#])/i' );
 }
