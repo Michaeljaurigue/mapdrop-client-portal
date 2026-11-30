@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       MapDrop Client Portal
  * Description:       Private client dashboards for MapDrop Digital: monthly summary, analytics, content calendar, directories and requests.
- * Version:           1.4.2
+ * Version:           1.4.3
  * Author:            MapDrop Digital
  * Author URI:        https://mapdropdigital.com
  * Requires at least: 6.0
@@ -14,7 +14,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'MDD_PORTAL_VERSION', '1.4.2' );
+define( 'MDD_PORTAL_VERSION', '1.4.3' );
 define( 'MDD_PORTAL_ROLE', 'mapdrop_client' );
 
 /* -------------------------------------------------------------------------
@@ -1842,6 +1842,16 @@ function mdd_hq_register_settings() {
 	} ) );
 }
 
+/** Sheets sends a bare time as a JS date in 1899; turn "2026-11-29 Sat Dec 30 1899 21:01:00 GMT-0600 (...)" into "2026-11-29, 9:01 pm". */
+function mdd_hq_clean_when( $v ) {
+	$v = (string) $v;
+	if ( preg_match( '/^(.*?)\s*\w{3} \w{3} \d{1,2} 1899 (\d{2}):(\d{2})/', $v, $m ) ) {
+		$h = (int) $m[2];
+		return trim( $m[1] ) . ', ' . ( ( $h % 12 ) ?: 12 ) . ':' . $m[3] . ( $h >= 12 ? ' pm' : ' am' );
+	}
+	return preg_replace( '/\s*GMT[+-]\d{4}.*$/', '', $v );
+}
+
 /** Pull the bridge key out of whatever was pasted (e.g. the whole Apps Script log line). */
 function mdd_hq_clean_key( $v ) {
 	$v = preg_replace( '/[^A-Za-z0-9-]/', '', (string) $v );
@@ -2058,7 +2068,7 @@ function mdd_hq_page() {
 					<p class="muted"><?php echo isset( $crm['error'] ) ? 'Waiting on the CRM connection.' : 'Nothing due. Nice.'; ?></p>
 				<?php endif; ?>
 				<?php if ( ! empty( $crm['inbox'] ) ) : ?>
-					<p class="muted" style="margin-top:12px"><strong>Inbox agent, last run <?php echo esc_html( $crm['inbox']['date'] ); ?>:</strong> <?php echo esc_html( $crm['inbox']['notes'] ); ?></p>
+					<p class="muted" style="margin-top:12px"><strong>Inbox agent, last run <?php echo esc_html( mdd_hq_clean_when( $crm['inbox']['date'] ) ); ?>:</strong> <?php echo esc_html( $crm['inbox']['notes'] ); ?></p>
 				<?php endif; ?>
 				<?php if ( ! empty( $crm['crm_url'] ) && preg_match( '#^https://docs\.google\.com/#', $crm['crm_url'] ) ) : ?>
 					<p><a class="button" href="<?php echo esc_url( $crm['crm_url'] ); ?>" target="_blank" rel="noopener">Open MapDrop CRM</a></p>
