@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       MapDrop Client Portal
  * Description:       Private client dashboards for MapDrop Digital: monthly summary, analytics, content calendar, directories and requests.
- * Version:           1.4.3
+ * Version:           1.5.0
  * Author:            MapDrop Digital
  * Author URI:        https://mapdropdigital.com
  * Requires at least: 6.0
@@ -14,7 +14,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'MDD_PORTAL_VERSION', '1.4.3' );
+define( 'MDD_PORTAL_VERSION', '1.5.0' );
 define( 'MDD_PORTAL_ROLE', 'mapdrop_client' );
 
 /* -------------------------------------------------------------------------
@@ -1916,6 +1916,61 @@ function mdd_hq_crm( $force = false ) {
 	return $data;
 }
 
+/**
+ * Website form leads go straight into the MapDrop CRM (WPForms "Free audit" form on /contact/).
+ * The WPForms email to hello@ still goes out, so the inbox agent is the backup if this call fails.
+ */
+add_action( 'wpforms_process_complete', 'mdd_hq_wpforms_lead', 10, 4 );
+function mdd_hq_wpforms_lead( $fields, $entry, $form_data, $entry_id ) {
+	$url = (string) get_option( 'mdd_hq_url', '' );
+	$key = mdd_hq_clean_key( (string) get_option( 'mdd_hq_key', '' ) );
+	if ( '' === $url || '' === $key ) {
+		return;
+	}
+	$lead  = array( 'key' => $key, 'action' => 'lead' );
+	$extra = array();
+	foreach ( (array) $fields as $f ) {
+		$label = strtolower( (string) ( $f['name'] ?? '' ) );
+		$value = trim( wp_strip_all_tags( (string) ( $f['value'] ?? '' ) ) );
+		if ( '' === $value ) {
+			continue;
+		}
+		if ( 'email' === ( $f['type'] ?? '' ) || false !== strpos( $label, 'email' ) ) {
+			$lead['email'] = $value;
+		} elseif ( preg_match( '/business|organi[sz]ation/', $label ) && empty( $lead['business'] ) ) {
+			$lead['business'] = $value;
+		} elseif ( false !== strpos( $label, 'name' ) && empty( $lead['name'] ) ) {
+			$lead['name'] = $value;
+		} elseif ( preg_match( '/website|url/', $label ) ) {
+			$lead['website'] = $value;
+		} elseif ( preg_match( '/help|service|interest/', $label ) ) {
+			$lead['help'] = $value;
+		} elseif ( preg_match( '/city|neighbo|location|where/', $label ) ) {
+			$lead['city'] = $value;
+		} elseif ( preg_match( '/anything|message|know|detail/', $label ) ) {
+			$lead['message'] = $value;
+		} else {
+			$extra[] = ( $f['name'] ?? 'Field' ) . ': ' . $value;
+		}
+	}
+	if ( empty( $lead['email'] ) ) {
+		return;
+	}
+	if ( $extra ) {
+		$lead['extra'] = implode( ' | ', $extra );
+	}
+	// Apps Script runs doPost before it answers with a redirect, so there is no need to follow it.
+	$res  = wp_remote_post( $url, array( 'timeout' => 12, 'redirection' => 0, 'body' => $lead ) );
+	$code = is_wp_error( $res ) ? 0 : (int) wp_remote_retrieve_response_code( $res );
+	if ( $code < 200 || $code >= 400 ) {
+		$fails   = (array) get_option( 'mdd_hq_lead_fails', array() );
+		$fails[] = array( 'when' => time(), 'who' => $lead['name'] ?? $lead['email'] );
+		update_option( 'mdd_hq_lead_fails', array_slice( $fails, -10 ), false );
+	} else {
+		delete_transient( 'mdd_hq_crm' );
+	}
+}
+
 function mdd_hq_money( $n ) {
 	return '$' . number_format( (float) $n, 0 );
 }
@@ -2050,6 +2105,31 @@ function mdd_hq_page() {
 			<div class="notice notice-warning inline"><p><?php echo 'not_connected' === $crm['error'] ? 'Connect your MapDrop CRM in <a href="' . esc_url( admin_url( 'admin.php?page=mapdrop-hq-settings' ) ) . '">HQ Settings</a> to see follow-ups and pipeline.' : 'Could not reach the CRM bridge right now (' . esc_html( $crm['error'] ) . '). Check the URL and key in HQ Settings.'; ?></p></div>
 		<?php endif; ?>
 
+		<?php
+		$fails = (array) get_option( 'mdd_hq_lead_fails', array() );
+		if ( $fails && isset( $_GET['clearfails'] ) && check_admin_referer( 'mdd_hq_clearfails' ) ) { // phpcs:ignore WordPress.Security.NonceVerification
+			delete_option( 'mdd_hq_lead_fails' );
+			$fails = array();
+		}
+		if ( $fails ) : ?>
+			<div class="notice notice-error inline"><p><strong><?php echo esc_html( count( $fails ) ); ?> website form lead(s) didn't reach the CRM</strong> (latest: <?php echo esc_html( end( $fails )['who'] . ', ' . wp_date( 'M j, g:i a', end( $fails )['when'] ) ); ?>). The WPForms email to hello@ still has them, so the inbox agent will log them on its next run. <a href="<?php echo esc_url( wp_nonce_url( admin_url( 'admin.php?page=mapdrop-hq&clearfails=1' ), 'mdd_hq_clearfails' ) ); ?>">Dismiss</a></p></div>
+		<?php endif;
+
+		$have = array_map( 'strtolower', wp_list_pluck( $clients, 'name' ) );
+		$won  = array_filter( isset( $crm['won'] ) ? (array) $crm['won'] : array(), function ( $w ) use ( $have ) {
+			$n = strtolower( $w['business'] ? $w['business'] : $w['name'] );
+			return '' !== $n && ! in_array( $n, $have, true );
+		} );
+		if ( $won ) : ?>
+			<div class="card" style="border-left:4px solid #1a7f4b"><h2>Won, needs a client portal</h2>
+			<?php foreach ( $won as $w ) :
+				$t = $w['business'] ? $w['business'] : $w['name']; ?>
+				<p><strong><?php echo esc_html( $t ); ?></strong> <span class="muted"><?php echo esc_html( $w['name'] . ' · ' . $w['email'] ); ?></span> · <a class="button button-small" href="<?php echo esc_url( add_query_arg( array( 'post_type' => 'mdd_client', 'post_title' => rawurlencode( $t ) ), admin_url( 'post-new.php' ) ) ); ?>">Create portal</a></p>
+			<?php endforeach; ?>
+			<p class="muted">Marked "Won" in the CRM with no portal yet. After creating it, fill in the plan so it counts toward monthly revenue.</p>
+			</div>
+		<?php endif; ?>
+
 		<div class="cols">
 			<div>
 				<div class="card"><h2>Today: follow-ups and leads</h2>
@@ -2099,6 +2179,14 @@ function mdd_hq_page() {
 					<?php endforeach; ?>
 					</tbody></table>
 					<p class="muted"><?php echo esc_html( (int) $crm['people'] ); ?> people in the CRM (platforms and personal emails left out).</p>
+					<?php if ( ! empty( $crm['by_source'] ) ) : ?>
+						<h2 style="margin-top:16px">Where people come from</h2>
+						<table><tbody>
+						<?php arsort( $crm['by_source'] ); foreach ( $crm['by_source'] as $src => $n ) : ?>
+							<tr><td><?php echo esc_html( $src ); ?></td><td style="text-align:right"><strong><?php echo esc_html( $n ); ?></strong></td></tr>
+						<?php endforeach; ?>
+						</tbody></table>
+					<?php endif; ?>
 				<?php else : ?><p class="muted"><?php echo isset( $crm['error'] ) ? 'Waiting on the CRM connection.' : 'No leads yet. Once real people email you, they show up here.'; ?></p><?php endif; ?>
 				</div>
 
