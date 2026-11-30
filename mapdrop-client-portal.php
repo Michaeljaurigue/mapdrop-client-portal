@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       MapDrop Client Portal
  * Description:       Private client dashboards for MapDrop Digital: monthly summary, analytics, content calendar, directories and requests.
- * Version:           1.4.1
+ * Version:           1.4.2
  * Author:            MapDrop Digital
  * Author URI:        https://mapdropdigital.com
  * Requires at least: 6.0
@@ -14,7 +14,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'MDD_PORTAL_VERSION', '1.4.1' );
+define( 'MDD_PORTAL_VERSION', '1.4.2' );
 define( 'MDD_PORTAL_ROLE', 'mapdrop_client' );
 
 /* -------------------------------------------------------------------------
@@ -1838,8 +1838,17 @@ function mdd_hq_register_settings() {
 		if ( '' === $v ) {
 			return (string) get_option( 'mdd_hq_key', '' ); // Blank keeps the saved key.
 		}
-		return 'clear' === strtolower( $v ) ? '' : preg_replace( '/[^A-Za-z0-9-]/', '', $v );
+		return 'clear' === strtolower( $v ) ? '' : mdd_hq_clean_key( $v );
 	} ) );
+}
+
+/** Pull the bridge key out of whatever was pasted (e.g. the whole Apps Script log line). */
+function mdd_hq_clean_key( $v ) {
+	$v = preg_replace( '/[^A-Za-z0-9-]/', '', (string) $v );
+	if ( preg_match( '/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[0-9a-f]{8})$/i', $v, $m ) ) {
+		return strtolower( $m[1] );
+	}
+	return $v;
 }
 
 function mdd_hq_settings_page() {
@@ -1852,7 +1861,7 @@ function mdd_hq_settings_page() {
 			<?php settings_fields( 'mdd_hq' ); ?>
 			<table class="form-table" role="presentation">
 				<tr><th scope="row"><label for="mdd_hq_url">CRM bridge URL</label></th><td><input class="large-text" type="url" id="mdd_hq_url" name="mdd_hq_url" value="<?php echo esc_attr( get_option( 'mdd_hq_url', '' ) ); ?>" placeholder="https://script.google.com/macros/s/.../exec"><p class="description">From Apps Script: Deploy &gt; Manage deployments &gt; Web app URL.</p></td></tr>
-				<tr><th scope="row"><label for="mdd_hq_key">CRM bridge key</label></th><td><input class="regular-text" type="password" id="mdd_hq_key" name="mdd_hq_key" value="" autocomplete="off" placeholder="<?php echo $has ? 'Saved (leave blank to keep)' : 'Paste the key from the script log'; ?>"><p class="description">Type <code>clear</code> to remove it.</p></td></tr>
+				<tr><th scope="row"><label for="mdd_hq_key">CRM bridge key</label></th><td><input class="regular-text" type="password" id="mdd_hq_key" name="mdd_hq_key" value="" autocomplete="off" placeholder="<?php echo $has ? 'Saved, ends in ' . substr( mdd_hq_clean_key( get_option( 'mdd_hq_key', '' ) ), -4 ) . ' (leave blank to keep)' : 'Paste the key from the script log'; ?>"><p class="description">Type <code>clear</code> to remove it.</p></td></tr>
 			</table>
 			<?php submit_button( 'Save' ); ?>
 		</form>
@@ -1862,7 +1871,7 @@ function mdd_hq_settings_page() {
 
 function mdd_hq_crm( $force = false ) {
 	$url = (string) get_option( 'mdd_hq_url', '' );
-	$key = (string) get_option( 'mdd_hq_key', '' );
+	$key = mdd_hq_clean_key( (string) get_option( 'mdd_hq_key', '' ) );
 	if ( '' === $url || '' === $key ) {
 		return array( 'error' => 'not_connected' );
 	}
