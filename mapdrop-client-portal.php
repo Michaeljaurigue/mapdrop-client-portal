@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       MapDrop Client Portal
  * Description:       Private client dashboards for MapDrop Digital: monthly summary, analytics, content calendar, directories and requests.
- * Version:           1.3.1
+ * Version:           1.3.2
  * Author:            MapDrop Digital
  * Author URI:        https://mapdropdigital.com
  * Requires at least: 6.0
@@ -14,7 +14,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'MDD_PORTAL_VERSION', '1.3.1' );
+define( 'MDD_PORTAL_VERSION', '1.3.2' );
 define( 'MDD_PORTAL_ROLE', 'mapdrop_client' );
 
 /* -------------------------------------------------------------------------
@@ -624,7 +624,7 @@ function mdd_portal_admin_index() {
 			'order'       => 'ASC',
 		)
 	);
-	$html = '<div class="mdd"><div class="mdd-card"><h3>Client portals (admin view)</h3>';
+	$html = '<div class="mdd"><div class="mdd-card"><h3>Client portals (admin view)</h3><p class="mdd-muted">Portal version ' . esc_html( MDD_PORTAL_VERSION ) . '</p>';
 	if ( ! $clients ) {
 		$html .= '<p>No clients yet. Add one in WordPress under <a href="' . esc_url( admin_url( 'post-new.php?post_type=mdd_client' ) ) . '">Client Portals &gt; Add Client</a>.</p>';
 	} else {
