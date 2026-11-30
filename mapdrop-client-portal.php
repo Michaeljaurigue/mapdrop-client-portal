@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       MapDrop Client Portal
  * Description:       Private client dashboards for MapDrop Digital: monthly summary, analytics, content calendar, directories and requests.
- * Version:           1.5.0
+ * Version:           1.6.0
  * Author:            MapDrop Digital
  * Author URI:        https://mapdropdigital.com
  * Requires at least: 6.0
@@ -14,7 +14,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'MDD_PORTAL_VERSION', '1.5.0' );
+define( 'MDD_PORTAL_VERSION', '1.6.0' );
 define( 'MDD_PORTAL_ROLE', 'mapdrop_client' );
 
 /* -------------------------------------------------------------------------
@@ -55,6 +55,253 @@ function mdd_portal_is_client( $user = null ) {
 	$user = $user ? $user : wp_get_current_user();
 	return $user && ! empty( $user->roles ) && in_array( MDD_PORTAL_ROLE, (array) $user->roles, true );
 }
+
+/* -------------------------------------------------------------------------
+ * Client sign-in security: emailed 2FA codes, trusted devices, short sessions
+ * Clients sign in with their password, then a 6-digit code sent to their email.
+ * A device can be remembered for 30 days. Admins use Wordfence 2FA instead.
+ * ---------------------------------------------------------------------- */
+
+define( 'MDD_2FA_TTL', 10 * MINUTE_IN_SECONDS );
+define( 'MDD_2FA_TRUST_DAYS', 30 );
+define( 'MDD_2FA_COOKIE', 'mdd_trusted_device' );
+
+add_filter( 'authenticate', 'mdd_2fa_authenticate', 99, 3 );
+
+function mdd_2fa_authenticate( $user, $username, $password ) {
+	if ( ! ( $user instanceof WP_User ) || ! mdd_portal_is_client( $user ) ) {
+		return $user;
+	}
+	if ( ( defined( 'XMLRPC_REQUEST' ) && XMLRPC_REQUEST ) || ( defined( 'REST_REQUEST' ) && REST_REQUEST ) || wp_doing_ajax() ) {
+		return new WP_Error( 'mdd_2fa', 'Client accounts can only sign in on the Client Portal page.' );
+	}
+	if ( mdd_2fa_is_trusted( $user->ID ) ) {
+		return $user;
+	}
+	$token = mdd_2fa_start( $user->ID );
+	if ( ! $token ) {
+		return new WP_Error( 'mdd_2fa', 'We could not send your sign-in code. Please try again in a minute, or email hello@mapdropdigital.com.' );
+	}
+	wp_safe_redirect( add_query_arg( 'mdd2fa', $token, mdd_portal_url() ) );
+	exit;
+}
+
+// One time, when 2FA ships: sign out every client so their next sign-in uses a code.
+add_action( 'admin_init', function () {
+	if ( get_option( 'mdd_2fa_rollout' ) ) {
+		return;
+	}
+	foreach ( get_users( array( 'role' => MDD_PORTAL_ROLE, 'fields' => 'ID' ) ) as $uid ) {
+		WP_Session_Tokens::get_instance( (int) $uid )->destroy_all();
+	}
+	update_option( 'mdd_2fa_rollout', time(), false );
+} );
+
+// Clients can't use application passwords (they would skip the emailed code).
+add_filter( 'wp_is_application_passwords_available_for_user', function ( $ok, $user ) {
+	return mdd_portal_is_client( $user ) ? false : $ok;
+}, 10, 2 );
+
+function mdd_2fa_key( $token ) {
+	return 'mdd2fa_' . hash( 'sha256', (string) $token );
+}
+
+function mdd_2fa_start( $user_id ) {
+	$token = wp_generate_password( 40, false, false );
+	$code  = sprintf( '%06d', wp_rand( 0, 999999 ) );
+	$p     = array(
+		'uid'   => (int) $user_id,
+		'hash'  => wp_hash( $code . '|' . $token ),
+		'exp'   => time() + MDD_2FA_TTL,
+		'tries' => 0,
+		'sends' => 1,
+		'last'  => time(),
+	);
+	if ( ! mdd_2fa_send( $user_id, $code ) ) {
+		return false;
+	}
+	set_transient( mdd_2fa_key( $token ), $p, MDD_2FA_TTL + 5 * MINUTE_IN_SECONDS );
+	return $token;
+}
+
+function mdd_2fa_send( $user_id, $code ) {
+	$u = get_userdata( $user_id );
+	if ( ! $u || ! is_email( $u->user_email ) ) {
+		return false;
+	}
+	$body  = "Hi " . ( $u->first_name ? $u->first_name : $u->display_name ) . ",\n\n";
+	$body .= "Your MapDrop Client Portal sign-in code is:\n\n    " . $code . "\n\n";
+	$body .= "It works for 10 minutes. Never share it with anyone, including us.\n\n";
+	$body .= "Didn't just try to sign in? Someone may know your password. Reset it here: " . wp_lostpassword_url( mdd_portal_url() ) . "\n\n";
+	$body .= "MapDrop Digital\nhttps://mapdropdigital.com";
+	return wp_mail( $u->user_email, 'Your MapDrop sign-in code: ' . $code, $body );
+}
+
+function mdd_2fa_pending( $token ) {
+	if ( ! is_string( $token ) || ! preg_match( '/^[A-Za-z0-9]{40}$/', $token ) ) {
+		return false;
+	}
+	$p = get_transient( mdd_2fa_key( $token ) );
+	return ( is_array( $p ) && $p['exp'] > time() ) ? $p : false;
+}
+
+add_action( 'template_redirect', 'mdd_2fa_handle', 4 );
+
+function mdd_2fa_handle() {
+	if ( 'POST' !== ( $_SERVER['REQUEST_METHOD'] ?? '' ) || empty( $_POST['mdd2fa_token'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification
+		return;
+	}
+	$token = sanitize_text_field( wp_unslash( $_POST['mdd2fa_token'] ) ); // phpcs:ignore WordPress.Security.NonceVerification
+	$back  = function ( $err ) use ( $token ) {
+		wp_safe_redirect( add_query_arg( array( 'mdd2fa' => $token, 'mdd2fa_err' => $err ), mdd_portal_url() ) );
+		exit;
+	};
+	if ( ! isset( $_POST['_mdd2fa'] ) || ! wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['_mdd2fa'] ) ), 'mdd2fa' ) ) {
+		$back( 'expired' );
+	}
+	$p = mdd_2fa_pending( $token );
+	if ( ! $p ) {
+		wp_safe_redirect( add_query_arg( 'mdd2fa_err', 'expired', mdd_portal_url() ) );
+		exit;
+	}
+	$key = mdd_2fa_key( $token );
+
+	if ( isset( $_POST['mdd2fa_resend'] ) ) {
+		if ( $p['sends'] >= 5 || time() - $p['last'] < 60 ) {
+			$back( 'wait' );
+		}
+		$code      = sprintf( '%06d', wp_rand( 0, 999999 ) );
+		$p['hash'] = wp_hash( $code . '|' . $token );
+		$p['exp']  = time() + MDD_2FA_TTL;
+		$p['sends']++;
+		$p['last'] = time();
+		mdd_2fa_send( $p['uid'], $code );
+		set_transient( $key, $p, MDD_2FA_TTL + 5 * MINUTE_IN_SECONDS );
+		$back( 'sent' );
+	}
+
+	$code = preg_replace( '/\D/', '', (string) wp_unslash( $_POST['mdd2fa_code'] ?? '' ) );
+	$p['tries']++;
+	if ( $p['tries'] > 5 ) {
+		delete_transient( $key );
+		wp_safe_redirect( add_query_arg( 'mdd2fa_err', 'locked', mdd_portal_url() ) );
+		exit;
+	}
+	if ( 6 !== strlen( $code ) || ! hash_equals( $p['hash'], wp_hash( $code . '|' . $token ) ) ) {
+		set_transient( $key, $p, MDD_2FA_TTL + 5 * MINUTE_IN_SECONDS );
+		$back( 'wrong' );
+	}
+
+	delete_transient( $key );
+	$user = get_userdata( $p['uid'] );
+	if ( ! $user || ! mdd_portal_is_client( $user ) ) {
+		wp_safe_redirect( mdd_portal_url() );
+		exit;
+	}
+	wp_set_current_user( $user->ID );
+	wp_set_auth_cookie( $user->ID, false, is_ssl() );
+	if ( ! empty( $_POST['mdd2fa_remember'] ) ) {
+		mdd_2fa_trust_device( $user->ID );
+	}
+	update_user_meta( $user->ID, '_mdd_last_signin', time() );
+	do_action( 'wp_login', $user->user_login, $user );
+	wp_safe_redirect( mdd_portal_url() );
+	exit;
+}
+
+function mdd_2fa_sig( $uid, $id, $exp ) {
+	return hash_hmac( 'sha256', $uid . '|' . $id . '|' . $exp, wp_salt( 'auth' ) );
+}
+
+function mdd_2fa_trust_device( $user_id ) {
+	$id      = wp_generate_password( 24, false, false );
+	$exp     = time() + MDD_2FA_TRUST_DAYS * DAY_IN_SECONDS;
+	$devices = array_filter( (array) get_user_meta( $user_id, '_mdd_trusted', true ), function ( $e ) {
+		return (int) $e > time();
+	} );
+	$devices[ $id ] = $exp;
+	update_user_meta( $user_id, '_mdd_trusted', array_slice( $devices, -10, null, true ) );
+	setcookie( MDD_2FA_COOKIE, $user_id . '.' . $id . '.' . $exp . '.' . mdd_2fa_sig( $user_id, $id, $exp ), array(
+		'expires'  => $exp,
+		'path'     => COOKIEPATH ? COOKIEPATH : '/',
+		'domain'   => COOKIE_DOMAIN ? COOKIE_DOMAIN : '',
+		'secure'   => is_ssl(),
+		'httponly' => true,
+		'samesite' => 'Lax',
+	) );
+}
+
+function mdd_2fa_is_trusted( $user_id ) {
+	if ( empty( $_COOKIE[ MDD_2FA_COOKIE ] ) ) {
+		return false;
+	}
+	$parts = explode( '.', sanitize_text_field( wp_unslash( $_COOKIE[ MDD_2FA_COOKIE ] ) ) );
+	if ( 4 !== count( $parts ) ) {
+		return false;
+	}
+	list( $uid, $id, $exp, $sig ) = $parts;
+	if ( (int) $uid !== (int) $user_id || (int) $exp < time() || ! hash_equals( mdd_2fa_sig( $uid, $id, $exp ), $sig ) ) {
+		return false;
+	}
+	$devices = (array) get_user_meta( $user_id, '_mdd_trusted', true );
+	return isset( $devices[ $id ] ) && (int) $devices[ $id ] > time();
+}
+
+function mdd_2fa_view( $token ) {
+	$errs = array(
+		'wrong' => 'That code didn\'t match. Check the newest email and try again.',
+		'sent'  => 'We sent you a new code.',
+		'wait'  => 'Please wait a minute before asking for another code.',
+	);
+	$err  = isset( $_GET['mdd2fa_err'] ) ? sanitize_key( $_GET['mdd2fa_err'] ) : ''; // phpcs:ignore WordPress.Security.NonceVerification
+	$html = '<h3>Check your email</h3><p class="mdd-muted">We sent a 6-digit code to the email on your account. It works for 10 minutes.</p>';
+	if ( isset( $errs[ $err ] ) ) {
+		$html .= '<p class="mdd-notice">' . esc_html( $errs[ $err ] ) . '</p>';
+	}
+	$html .= '<form method="post" action="' . esc_url( mdd_portal_url() ) . '" autocomplete="off">';
+	$html .= wp_nonce_field( 'mdd2fa', '_mdd2fa', false, false );
+	$html .= '<input type="hidden" name="mdd2fa_token" value="' . esc_attr( $token ) . '">';
+	$html .= '<p><label for="mdd2fa_code">Sign-in code</label><br><input id="mdd2fa_code" name="mdd2fa_code" inputmode="numeric" pattern="[0-9 ]*" maxlength="7" autocomplete="one-time-code" required style="font-size:22px;letter-spacing:6px;width:12ch"></p>';
+	$html .= '<p><label><input type="checkbox" name="mdd2fa_remember" value="1" checked> Remember this device for 30 days</label></p>';
+	$html .= '<p><button class="mdd-btn" type="submit">Sign in</button></p>';
+	$html .= '</form>';
+	$html .= '<form method="post" action="' . esc_url( mdd_portal_url() ) . '">' . wp_nonce_field( 'mdd2fa', '_mdd2fa', false, false ) . '<input type="hidden" name="mdd2fa_token" value="' . esc_attr( $token ) . '"><p class="mdd-muted">No email? Check spam, or <button type="submit" name="mdd2fa_resend" value="1" style="background:none;border:0;padding:0;color:inherit;text-decoration:underline;cursor:pointer">send a new code</button>.</p></form>';
+	return $html;
+}
+
+// Client sessions last 12 hours at most, even with "remember me".
+add_filter( 'auth_cookie_expiration', function ( $length, $user_id ) {
+	$u = get_userdata( $user_id );
+	return ( $u && mdd_portal_is_client( $u ) ) ? 12 * HOUR_IN_SECONDS : $length;
+}, 10, 2 );
+
+// Client passwords: at least 12 characters.
+add_action( 'validate_password_reset', function ( $errors, $user ) {
+	if ( $user instanceof WP_User && mdd_portal_is_client( $user ) && isset( $_POST['pass1'] ) && strlen( (string) wp_unslash( $_POST['pass1'] ) ) < 12 ) { // phpcs:ignore WordPress.Security.NonceVerification
+		$errors->add( 'mdd_short', 'Please use at least 12 characters for your portal password.' );
+	}
+}, 10, 2 );
+
+// Admin: see and reset a client's remembered devices on their user screen.
+add_action( 'edit_user_profile', function ( $user ) {
+	if ( ! current_user_can( 'manage_options' ) || ! mdd_portal_is_client( $user ) ) {
+		return;
+	}
+	$devices = array_filter( (array) get_user_meta( $user->ID, '_mdd_trusted', true ), function ( $e ) {
+		return (int) $e > time();
+	} );
+	$last = (int) get_user_meta( $user->ID, '_mdd_last_signin', true );
+	echo '<h2>MapDrop portal security</h2><table class="form-table" role="presentation"><tr><th>Sign-in</th><td>Password plus an emailed 6-digit code. ';
+	echo 'Last code sign-in: ' . esc_html( $last ? wp_date( 'M j, Y g:i a', $last ) : 'never' ) . '. Remembered devices: ' . esc_html( count( $devices ) ) . '.</td></tr>';
+	echo '<tr><th>Lock down</th><td><label><input type="checkbox" name="mdd_forget_devices" value="1"> Sign this client out everywhere and forget their remembered devices</label></td></tr></table>';
+} );
+
+add_action( 'edit_user_profile_update', function ( $user_id ) {
+	if ( current_user_can( 'manage_options' ) && ! empty( $_POST['mdd_forget_devices'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification -- core verifies the profile form nonce.
+		delete_user_meta( $user_id, '_mdd_trusted' );
+		WP_Session_Tokens::get_instance( $user_id )->destroy_all();
+	}
+} );
 
 /* -------------------------------------------------------------------------
  * Client Portals post type (admin only)
@@ -386,6 +633,11 @@ add_action( 'template_redirect', 'mdd_portal_nocache' );
 function mdd_portal_nocache() {
 	if ( mdd_portal_is_portal_page() ) {
 		nocache_headers();
+		header( 'X-Robots-Tag: noindex, nofollow, noarchive' );
+		header( 'Referrer-Policy: same-origin' );
+		header( "Content-Security-Policy: frame-ancestors 'none'" );
+		header( 'X-Content-Type-Options: nosniff' );
+		header( 'Permissions-Policy: camera=(), microphone=(), geolocation=()' );
 		if ( ! defined( 'DONOTCACHEPAGE' ) ) {
 			define( 'DONOTCACHEPAGE', true );
 		}
@@ -512,6 +764,7 @@ function mdd_portal_css() {
 .mdd-card{background:#fff;border:1px solid var(--mdd-line);border-radius:14px;padding:22px;margin-bottom:16px}
 .mdd-card h3{margin:0 0 10px;font-size:1.1rem}
 .mdd-muted{color:var(--mdd-muted);font-size:.92rem}
+.mdd-notice{background:#fff2e5;border-left:4px solid var(--mdd-accent,#FF6B2C);padding:10px 12px;border-radius:6px}
 .mdd-stats{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:12px;margin-bottom:16px}
 .mdd-stat{background:#fff;border:1px solid var(--mdd-line);border-left:4px solid var(--mdd-accent);border-radius:12px;padding:16px}
 .mdd-stat .l{font-size:.85rem;color:var(--mdd-muted)}
@@ -600,7 +853,19 @@ function mdd_portal_login_view() {
 	if ( $b['logo'] ) {
 		$html .= '<p><img src="' . esc_url( $b['logo'] ) . '" alt="MapDrop Digital" style="height:48px;width:auto"></p>';
 	}
+	$pending_token = isset( $_GET['mdd2fa'] ) ? sanitize_text_field( wp_unslash( $_GET['mdd2fa'] ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification
+	if ( $pending_token && mdd_2fa_pending( $pending_token ) ) {
+		return $html . mdd_2fa_view( $pending_token ) . '</div></div>';
+	}
 	$html .= '<h3>Client Portal</h3><p class="mdd-muted">Log in to see your results, upcoming content and requests.</p>';
+	$why   = array(
+		'expired' => 'That sign-in code expired. Please log in again.',
+		'locked'  => 'Too many wrong codes. Please log in again to get a new one.',
+	);
+	$e     = isset( $_GET['mdd2fa_err'] ) ? sanitize_key( $_GET['mdd2fa_err'] ) : ''; // phpcs:ignore WordPress.Security.NonceVerification
+	if ( isset( $why[ $e ] ) ) {
+		$html .= '<p class="mdd-notice">' . esc_html( $why[ $e ] ) . '</p>';
+	}
 	$html .= wp_login_form(
 		array(
 			'echo'           => false,
