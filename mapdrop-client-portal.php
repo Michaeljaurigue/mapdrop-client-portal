@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       MapDrop Client Portal
  * Description:       Private client dashboards for MapDrop Digital: monthly summary, analytics, content calendar, directories and requests.
- * Version:           1.7.0
+ * Version:           1.7.1
  * Author:            MapDrop Digital
  * Author URI:        https://mapdropdigital.com
  * Requires at least: 6.0
@@ -14,7 +14,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'MDD_PORTAL_VERSION', '1.7.0' );
+define( 'MDD_PORTAL_VERSION', '1.7.1' );
 define( 'MDD_PORTAL_ROLE', 'mapdrop_client' );
 
 require_once __DIR__ . '/includes/hq-home.php';
@@ -2090,7 +2090,8 @@ function mdd_hq_login_redirect( $redirect_to, $requested, $user ) {
 add_action( 'load-index.php', 'mdd_hq_dashboard_redirect' );
 
 function mdd_hq_dashboard_redirect() {
-	if ( current_user_can( 'manage_options' ) && empty( $_GET['classic'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification
+	// Only the bare Dashboard. Any query string (Site Kit's Google sign-in and OAuth callback, other plugins' actions) passes through.
+	if ( current_user_can( 'manage_options' ) && empty( $_GET ) && empty( $_POST ) ) { // phpcs:ignore WordPress.Security.NonceVerification
 		wp_safe_redirect( admin_url( 'admin.php?page=mapdrop-hq' ) );
 		exit;
 	}
