@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       MapDrop Client Portal
  * Description:       Private client dashboards for MapDrop Digital: monthly summary, analytics, content calendar, directories and requests.
- * Version:           1.4.0
+ * Version:           1.4.1
  * Author:            MapDrop Digital
  * Author URI:        https://mapdropdigital.com
  * Requires at least: 6.0
@@ -14,7 +14,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'MDD_PORTAL_VERSION', '1.4.0' );
+define( 'MDD_PORTAL_VERSION', '1.4.1' );
 define( 'MDD_PORTAL_ROLE', 'mapdrop_client' );
 
 /* -------------------------------------------------------------------------
@@ -1870,9 +1870,22 @@ function mdd_hq_crm( $force = false ) {
 	if ( false !== $cached ) {
 		return $cached;
 	}
-	$res = wp_remote_post( $url, array( 'timeout' => 20, 'body' => array( 'key' => $key ) ) );
+	// Apps Script answers a POST with a 302 to a one-time result URL that must be fetched with GET.
+	$res = wp_remote_post( $url, array( 'timeout' => 20, 'redirection' => 0, 'body' => array( 'key' => $key ) ) );
 	if ( is_wp_error( $res ) ) {
 		return array( 'error' => 'unreachable' );
+	}
+	$code = (int) wp_remote_retrieve_response_code( $res );
+	if ( $code >= 300 && $code < 400 ) {
+		$next = wp_remote_retrieve_header( $res, 'location' );
+		$host = $next ? wp_parse_url( $next, PHP_URL_HOST ) : '';
+		if ( ! $host || ! preg_match( '/(^|\.)(googleusercontent|google)\.com$/', $host ) ) {
+			return array( 'error' => 'bad_redirect' );
+		}
+		$res = wp_remote_get( $next, array( 'timeout' => 20 ) );
+		if ( is_wp_error( $res ) ) {
+			return array( 'error' => 'unreachable' );
+		}
 	}
 	$data = json_decode( wp_remote_retrieve_body( $res ), true );
 	if ( ! is_array( $data ) ) {
