@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       MapDrop Client Portal
  * Description:       Private client dashboards for MapDrop Digital: monthly summary, analytics, content calendar, directories and requests.
- * Version:           1.6.0
+ * Version:           1.7.0
  * Author:            MapDrop Digital
  * Author URI:        https://mapdropdigital.com
  * Requires at least: 6.0
@@ -14,8 +14,10 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'MDD_PORTAL_VERSION', '1.6.0' );
+define( 'MDD_PORTAL_VERSION', '1.7.0' );
 define( 'MDD_PORTAL_ROLE', 'mapdrop_client' );
+
+require_once __DIR__ . '/includes/hq-home.php';
 
 /* -------------------------------------------------------------------------
  * Activation: client role + portal page
@@ -881,6 +883,9 @@ function mdd_portal_login_view() {
 }
 
 function mdd_portal_admin_index() {
+	if ( function_exists( 'mdd_hqh_render' ) ) {
+		return mdd_hqh_render();
+	}
 	$clients = get_posts(
 		array(
 			'post_type'   => 'mdd_client',
@@ -2137,6 +2142,7 @@ function mdd_hq_settings_page() {
 			<table class="form-table" role="presentation">
 				<tr><th scope="row"><label for="mdd_hq_url">CRM bridge URL</label></th><td><input class="large-text" type="url" id="mdd_hq_url" name="mdd_hq_url" value="<?php echo esc_attr( get_option( 'mdd_hq_url', '' ) ); ?>" placeholder="https://script.google.com/macros/s/.../exec"><p class="description">From Apps Script: Deploy &gt; Manage deployments &gt; Web app URL.</p></td></tr>
 				<tr><th scope="row"><label for="mdd_hq_key">CRM bridge key</label></th><td><input class="regular-text" type="password" id="mdd_hq_key" name="mdd_hq_key" value="" autocomplete="off" placeholder="<?php echo $has ? 'Saved, ends in ' . substr( mdd_hq_clean_key( get_option( 'mdd_hq_key', '' ) ), -4 ) . ' (leave blank to keep)' : 'Paste the key from the script log'; ?>"><p class="description">Type <code>clear</code> to remove it.</p></td></tr>
+				<?php mdd_hqh_settings_rows(); ?>
 			</table>
 			<?php submit_button( 'Save' ); ?>
 		</form>
